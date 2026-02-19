@@ -47,8 +47,9 @@ Note: `alphabet` size 26 produces 26×25 = 650 pairwise fonts per base font.
 - This is a research demo, not a hardened PDF editor.
 
 ## Limitations
-- Only text drawn with `Tj` / `TJ` operators is handled. Words split across multiple text operators will not be replaced.
-- Best results with embedded TrueType fonts. CID/Type0 fonts and complex encodings are not fully handled.
+- Handles words split across **multiple text operators** (`Tj`, `TJ`) as long as they are within a contiguous text chunk (no explicit text-positioning operators between them).
+- For **Type1 fonts**, the script remaps `/Encoding` differences to preserve visible glyphs. For **non-embedded TrueType fonts**, it falls back to system fonts (macOS paths) to build the malicious font.
+- CID/Type0 fonts and complex CMaps are not fully handled.
 
 ## Files
 - `scripts/pdf_swap.py`: main pipeline

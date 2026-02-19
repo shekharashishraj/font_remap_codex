@@ -22,8 +22,33 @@ from PyPDF2.generic import (
     TextStringObject,
 )
 from fontTools.ttLib import TTFont
+from pdfminer.encodingdb import EncodingDB
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "font_cache")
+TEXT_SHOW_OPS = {b"Tj", b"TJ", b"'", b'"'}
+BOUNDARY_OPS = {
+    b"BT",
+    b"ET",
+    b"Td",
+    b"TD",
+    b"T*",
+    b"Tm",
+    b"cm",
+    b"q",
+    b"Q",
+}
+SYSTEM_FONT_DIRS = [
+    "/System/Library/Fonts/Supplemental",
+    "/Library/Fonts",
+]
+SYSTEM_FONT_MAP = {
+    "ArialMT": "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "Arial-BoldMT": "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "TimesNewRomanPSMT": "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+    "TimesNewRomanPS-BoldMT": "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+    "TimesNewRomanPS-BoldItalicMT": "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+    "TimesNewRomanPS-ItalicMT": "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+}
 
 
 @dataclass
@@ -39,6 +64,39 @@ def _ensure_cache_dir():
 def _random_tag():
     # 6 uppercase letters like PDF subset tags
     return "".join([secrets.choice(string.ascii_uppercase) for _ in range(6)])
+
+
+def _normalize_font_name(name: str):
+    name = os.path.splitext(name)[0]
+    return "".join([c.lower() for c in name if c.isalnum()])
+
+
+def _font_name_variants(name: str):
+    n = _normalize_font_name(name)
+    variants = {n}
+    for suf in ("psmt", "mt", "ps"):
+        if n.endswith(suf):
+            variants.add(n[: -len(suf)])
+    return list(variants)
+
+
+def _resolve_system_font(base_name: str):
+    if base_name in SYSTEM_FONT_MAP:
+        path = SYSTEM_FONT_MAP[base_name]
+        if os.path.exists(path):
+            return path
+
+    targets = _font_name_variants(base_name)
+    for root in SYSTEM_FONT_DIRS:
+        if not os.path.isdir(root):
+            continue
+        for fname in os.listdir(root):
+            if not fname.lower().endswith((".ttf", ".otf")):
+                continue
+            norm = _normalize_font_name(fname)
+            if any(t in norm for t in targets):
+                return os.path.join(root, fname)
+    return None
 
 
 def _text_from_tokens(tokens: List):
@@ -164,15 +222,25 @@ def _find_occurrences(text: str, target: str):
     return starts
 
 
+def _decode_text_operand(obj):
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, (bytes, ByteStringObject)):
+        return bytes(obj).decode("latin-1")
+    return ""
+
+
 def _operation_text(operands, operator):
     if operator == b"Tj":
-        if isinstance(operands[0], str):
-            return operands[0]
-        if isinstance(operands[0], bytes):
-            return operands[0].decode("latin-1")
-        return ""
+        return _decode_text_operand(operands[0])
     if operator == b"TJ":
         return _text_from_tokens(operands[0])
+    if operator == b"'":
+        return _decode_text_operand(operands[0])
+    if operator == b'"':
+        if len(operands) >= 3:
+            return _decode_text_operand(operands[2])
+        return ""
     return ""
 
 
@@ -181,6 +249,10 @@ def _tokens_from_operation(operands, operator):
         return [operands[0]]
     if operator == b"TJ":
         return operands[0]
+    if operator == b"'":
+        return [operands[0]]
+    if operator == b'"':
+        return [operands[2]]
     raise ValueError("Not a text-show operator")
 
 
@@ -258,8 +330,127 @@ def _clone_font_dict(font_obj: DictionaryObject):
     return new_font
 
 
+def _base_encoding_list(name: str):
+    if name in EncodingDB.encodings:
+        enc = EncodingDB.encodings[name]
+        base = [None] * 256
+        for i, glyph in enumerate(enc):
+            if i < 256:
+                base[i] = glyph
+        return base
+    return [None] * 256
+
+
+def _parse_encoding(encoding_obj):
+    base_name = "StandardEncoding"
+    diff_map: Dict[int, str] = {}
+
+    if encoding_obj is None:
+        return base_name, diff_map
+
+    if hasattr(encoding_obj, "get_object"):
+        encoding_obj = encoding_obj.get_object()
+
+    if isinstance(encoding_obj, NameObject):
+        base_name = str(encoding_obj).lstrip("/")
+        return base_name, diff_map
+
+    if isinstance(encoding_obj, DictionaryObject):
+        base = encoding_obj.get("/BaseEncoding")
+        if base:
+            base_name = str(base).lstrip("/")
+        diffs = encoding_obj.get("/Differences", [])
+        if hasattr(diffs, "get_object"):
+            diffs = diffs.get_object()
+        code = None
+        for item in diffs:
+            if isinstance(item, NumberObject):
+                code = int(item)
+            elif isinstance(item, NameObject) and code is not None:
+                diff_map[code] = str(item).lstrip("/")
+                code += 1
+    return base_name, diff_map
+
+
+def _build_differences(diff_map: Dict[int, str]):
+    diffs = []
+    current = None
+    for code in sorted(diff_map.keys()):
+        if current is None or code != current + 1:
+            diffs.append(NumberObject(code))
+        diffs.append(NameObject(f"/{diff_map[code]}"))
+        current = code
+    return ArrayObject(diffs)
+
+
+def _make_new_type1_font(writer: PdfWriter, font_obj: DictionaryObject, mapping: Dict[int, int]):
+    base_name = str(font_obj.get("/BaseFont", "/Font")).lstrip("/")
+    new_tag = _random_tag()
+    new_base_name = f"{new_tag}+{base_name.split('+')[-1]}"
+
+    new_font = _clone_font_dict(font_obj)
+    fd_obj = font_obj.get("/FontDescriptor")
+    if fd_obj:
+        new_font[NameObject("/BaseFont")] = NameObject(f"/{new_base_name}")
+        fd = fd_obj.get_object()
+        new_fd = _clone_font_dict(fd)
+        new_fd[NameObject("/FontName")] = NameObject(f"/{new_base_name}")
+        new_fd_ref = writer._add_object(new_fd)
+        new_font[NameObject("/FontDescriptor")] = new_fd_ref
+    else:
+        # Keep BaseFont for standard 14 fonts without descriptor.
+        new_base_name = base_name
+
+    base_enc_name, diff_map = _parse_encoding(font_obj.get("/Encoding"))
+    base_list = _base_encoding_list(base_enc_name)
+    full_map = list(base_list)
+    for code, glyph in diff_map.items():
+        if 0 <= code < len(full_map):
+            full_map[code] = glyph
+
+    for new_cp, old_cp in mapping.items():
+        if 0 <= new_cp < 256 and 0 <= old_cp < 256:
+            glyph = full_map[old_cp]
+            if glyph:
+                diff_map[new_cp] = glyph
+
+    new_encoding = DictionaryObject()
+    if base_enc_name:
+        new_encoding[NameObject("/BaseEncoding")] = NameObject(f"/{base_enc_name}")
+    new_encoding[NameObject("/Differences")] = _build_differences(diff_map)
+    new_font[NameObject("/Encoding")] = writer._add_object(new_encoding)
+
+    first_char = int(font_obj.get("/FirstChar", 0))
+    widths_obj = font_obj.get("/Widths", [])
+    if hasattr(widths_obj, "get_object"):
+        widths_obj = widths_obj.get_object()
+    widths = list(widths_obj)
+    for new_cp, old_cp in mapping.items():
+        idx_new = new_cp - first_char
+        idx_old = old_cp - first_char
+        if 0 <= idx_new < len(widths) and 0 <= idx_old < len(widths):
+            widths[idx_new] = widths[idx_old]
+    new_font[NameObject("/Widths")] = ArrayObject([NumberObject(w) for w in widths])
+
+    new_font_ref = writer._add_object(new_font)
+    return new_font_ref, new_base_name
+
+
 def _make_new_font(writer: PdfWriter, font_obj: DictionaryObject, mapping: Dict[int, int]):
-    font_bytes, font_file_key = _get_font_file_bytes(font_obj)
+    subtype = str(font_obj.get("/Subtype", "")).lstrip("/")
+    if subtype in ("Type1", "MMType1"):
+        return _make_new_type1_font(writer, font_obj, mapping)
+
+    try:
+        font_bytes, font_file_key = _get_font_file_bytes(font_obj)
+    except ValueError:
+        base_name = str(font_obj.get("/BaseFont", "/Font")).lstrip("/")
+        sys_font = _resolve_system_font(base_name)
+        if not sys_font:
+            raise
+        with open(sys_font, "rb") as f:
+            font_bytes = f.read()
+        font_file_key = "/FontFile2"
     base_name = str(font_obj.get("/BaseFont", "/Font"))
     base_name = base_name.lstrip("/")
     new_tag = _random_tag()
@@ -349,6 +540,170 @@ def _get_or_create_font(
     return new_font_name
 
 
+def _replace_in_text_op(
+    operands,
+    operator,
+    ranges,
+    mapping,
+    conflict,
+    font_key,
+    current_font,
+    current_size,
+    page,
+    writer,
+    font_cache,
+):
+    tokens = _tokens_from_operation(operands, operator)
+    segments = _segments_from_tokens(tokens)
+    out_ops = []
+
+    # Expand quoted show ops to explicit text operators when modifying.
+    if operator == b"'":
+        out_ops.append(([], b"T*"))
+    elif operator == b'"':
+        if len(operands) >= 2:
+            out_ops.append(([operands[0]], b"Tw"))
+            out_ops.append(([operands[1]], b"Tc"))
+        out_ops.append(([], b"T*"))
+
+    remaining_segments = segments
+    offset = 0
+    for range_start, range_end, old_slice, new_slice in ranges:
+        before, mid, after = _slice_segments(
+            remaining_segments, range_start - offset, range_end - offset
+        )
+        if before:
+            b_tokens = _tokens_from_segments(before)
+            out_ops.append(_operation_from_tokens(b_tokens))
+        if mid:
+            mid = _replace_segments_text(mid, new_slice)
+            if conflict:
+                pos = 0
+                for text, nums, kind in mid:
+                    for idx_ch, ch in enumerate(text):
+                        old_ch = old_slice[pos]
+                        new_ch = new_slice[pos]
+                        pos += 1
+                        char_map = {ord(new_ch): ord(old_ch)}
+                        swap_font_name = _get_or_create_font(
+                            writer, page, font_key, char_map, font_cache
+                        )
+                        out_ops.append(
+                            ([swap_font_name, NumberObject(current_size)], b"Tf")
+                        )
+                        if kind == "bytes":
+                            tok = ByteStringObject(ch.encode("latin-1"))
+                        else:
+                            tok = TextStringObject(ch)
+                        token_list = [tok]
+                        if idx_ch == len(text) - 1 and nums:
+                            token_list.extend(nums)
+                        out_ops.append(_operation_from_tokens(token_list))
+                out_ops.append(([current_font, NumberObject(current_size)], b"Tf"))
+            else:
+                swap_font_name = _get_or_create_font(
+                    writer, page, font_key, mapping, font_cache
+                )
+                out_ops.append(([swap_font_name, NumberObject(current_size)], b"Tf"))
+                mid_tokens = _tokens_from_segments(mid)
+                out_ops.append(_operation_from_tokens(mid_tokens))
+                out_ops.append(([current_font, NumberObject(current_size)], b"Tf"))
+        remaining_segments = after
+        offset = range_end
+
+    if remaining_segments:
+        a_tokens = _tokens_from_segments(remaining_segments)
+        out_ops.append(_operation_from_tokens(a_tokens))
+
+    return out_ops
+
+
+def _process_chunk(
+    chunk_ops,
+    current_font,
+    current_size,
+    page,
+    writer,
+    font_cache,
+    old_word,
+    new_word,
+):
+    chunk_text = ""
+    op_offsets: Dict[int, int] = {}
+    text_op_indices = []
+    for idx, (operands, operator) in enumerate(chunk_ops):
+        if operator in TEXT_SHOW_OPS:
+            text = _operation_text(operands, operator)
+            op_offsets[idx] = len(chunk_text)
+            chunk_text += text
+            text_op_indices.append(idx)
+
+    if not chunk_text or old_word not in chunk_text:
+        return chunk_ops, 0
+
+    if current_font is None or current_size is None:
+        return chunk_ops, 0
+
+    starts = _find_occurrences(chunk_text, old_word)
+    if not starts:
+        return chunk_ops, 0
+
+    replacement_chars = [None] * len(chunk_text)
+    for start in starts:
+        for j, ch in enumerate(new_word):
+            replacement_chars[start + j] = ch
+
+    ranges_by_op: Dict[int, List[Tuple[int, int, str, str]]] = {}
+    for idx in text_op_indices:
+        operands, operator = chunk_ops[idx]
+        text = _operation_text(operands, operator)
+        start_offset = op_offsets[idx]
+        rep_slice = replacement_chars[start_offset : start_offset + len(text)]
+        ranges = []
+        i = 0
+        while i < len(text):
+            if rep_slice[i] is None:
+                i += 1
+                continue
+            j = i
+            new_chars = []
+            while j < len(text) and rep_slice[j] is not None:
+                new_chars.append(rep_slice[j])
+                j += 1
+            old_slice = text[i:j]
+            new_slice = "".join(new_chars)
+            ranges.append((i, j, old_slice, new_slice))
+            i = j
+        if ranges:
+            ranges_by_op[idx] = ranges
+
+    mapping, conflict = _build_mapping(old_word, new_word)
+    new_chunk = []
+    for idx, (operands, operator) in enumerate(chunk_ops):
+        if operator in TEXT_SHOW_OPS and idx in ranges_by_op:
+            if current_font is None or current_size is None:
+                new_chunk.append((operands, operator))
+                continue
+            new_chunk.extend(
+                _replace_in_text_op(
+                    operands,
+                    operator,
+                    ranges_by_op[idx],
+                    mapping,
+                    conflict,
+                    current_font,
+                    current_font,
+                    current_size,
+                    page,
+                    writer,
+                    font_cache,
+                )
+            )
+        else:
+            new_chunk.append((operands, operator))
+
+    return new_chunk, len(starts)
+
 def replace_word_in_pdf(input_pdf: str, output_pdf: str, old_word: str, new_word: str):
     reader = PdfReader(input_pdf)
     writer = PdfWriter()
@@ -363,88 +718,48 @@ def replace_word_in_pdf(input_pdf: str, output_pdf: str, old_word: str, new_word
         current_font = None
         current_size = None
         font_cache = {}
+        chunk_ops = []
+
+        def flush_chunk():
+            nonlocal replaced
+            if not chunk_ops:
+                return
+            chunk_out, count = _process_chunk(
+                chunk_ops,
+                current_font,
+                current_size,
+                page,
+                writer,
+                font_cache,
+                old_word,
+                new_word,
+            )
+            new_ops.extend(chunk_out)
+            replaced += count
+            chunk_ops.clear()
 
         for operands, operator in ops:
             if operator == b"Tf":
+                flush_chunk()
+                new_ops.append((operands, operator))
                 current_font = operands[0]
                 current_size = float(operands[1])
+                continue
+
+            if operator in BOUNDARY_OPS:
+                flush_chunk()
                 new_ops.append((operands, operator))
                 continue
 
-            if operator in (b"Tj", b"TJ") and isinstance(current_font, NameObject):
-                text = _operation_text(operands, operator)
-                if old_word in text:
-                    tokens = _tokens_from_operation(operands, operator)
-                    segments = _segments_from_tokens(tokens)
-                    flat = "".join([t for t, _, _ in segments])
-                    starts = _find_occurrences(flat, old_word)
-                    if starts:
-                        font_key = current_font
-                        mapping, conflict = _build_mapping(old_word, new_word)
+            if operator in (b"'", b'"'):
+                flush_chunk()
+                chunk_ops.append((operands, operator))
+                flush_chunk()
+                continue
 
-                        remaining_segments = segments
-                        offset = 0
-                        for start in starts:
-                            before, mid, after = _slice_segments(
-                                remaining_segments,
-                                start - offset,
-                                start - offset + len(old_word),
-                            )
-                            if before:
-                                b_tokens = _tokens_from_segments(before)
-                                new_ops.append(_operation_from_tokens(b_tokens))
-                            if mid:
-                                mid = _replace_segments_text(mid, new_word)
-                                if conflict:
-                                    # Per-character font switching to handle one-to-many mappings.
-                                    pos = 0
-                                    for text, nums, kind in mid:
-                                        for idx_ch, ch in enumerate(text):
-                                            old_ch = old_word[pos]
-                                            new_ch = new_word[pos]
-                                            pos += 1
-                                            char_map = {ord(new_ch): ord(old_ch)}
-                                            swap_font_name = _get_or_create_font(
-                                                writer, page, font_key, char_map, font_cache
-                                            )
-                                            new_ops.append(
-                                                ([swap_font_name, NumberObject(current_size)], b"Tf")
-                                            )
-                                            if kind == "bytes":
-                                                tok = ByteStringObject(ch.encode("latin-1"))
-                                            else:
-                                                tok = TextStringObject(ch)
-                                            tokens = [tok]
-                                            if idx_ch == len(text) - 1 and nums:
-                                                tokens.extend(nums)
-                                            new_ops.append(_operation_from_tokens(tokens))
-                                    new_ops.append(
-                                        ([current_font, NumberObject(current_size)], b"Tf")
-                                    )
-                                else:
-                                    swap_font_name = _get_or_create_font(
-                                        writer, page, font_key, mapping, font_cache
-                                    )
-                                    # switch to malicious font
-                                    new_ops.append(
-                                        ([swap_font_name, NumberObject(current_size)], b"Tf")
-                                    )
-                                    mid_tokens = _tokens_from_segments(mid)
-                                    new_ops.append(_operation_from_tokens(mid_tokens))
-                                    # restore original font
-                                    new_ops.append(
-                                        ([current_font, NumberObject(current_size)], b"Tf")
-                                    )
-                                replaced += 1
-                            remaining_segments = after
-                            offset = start + len(old_word)
+            chunk_ops.append((operands, operator))
 
-                        if remaining_segments:
-                            a_tokens = _tokens_from_segments(remaining_segments)
-                            new_ops.append(_operation_from_tokens(a_tokens))
-                        continue
-
-            new_ops.append((operands, operator))
+        flush_chunk()
 
         content.operations = new_ops
         page[NameObject("/Contents")] = writer._add_object(content)
